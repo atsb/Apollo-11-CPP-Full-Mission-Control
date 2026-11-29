@@ -1,5 +1,8 @@
 # Apollo 11 Mission Control
 
+<img width="1240" height="781" alt="1" src="https://github.com/user-attachments/assets/c16eb429-add2-404c-92ed-9530276f8891" />
+<img width="1439" height="870" alt="2" src="https://github.com/user-attachments/assets/2e9572d9-93be-43b7-9dab-6931ed83a8fb" />
+
 ## AI Notice
 
 This project used Generative LLMs in the following ways:
@@ -104,24 +107,6 @@ encoding uses 0.3288792 m/count and the fivefold high-range scale. The original
 radar gate requests the actual word; no fabricated radar interrupt is inserted.
 No modeled RCS torque or CDU feedback is present; RCS output words are visible.
 
-The spacecraft model is experimental; it has not been validated against a
-complete historical trajectory. The SDL3 frontend requires a real SDL3 SDK.
-
-The native executive remains a centisecond/atomic-job implementation; the
-separate rope mode remains instruction-timed. The independent assembly audit,
-P37's nine known numerical discrepancies, authentic ground-loaded
-LAT(SPL)/ATIGINC data, historic radar-overload replay, full 6DOF coupling and
-P63–P66/P12 complete trajectories remain unresolved.
-
-## Source layout and formatting
-
-All translation units are in `src/`; all headers are in `includes/`. Both
-folders are flat, and filenames use PascalCase. The embedded processor and
-flight data retain their original naming conventions. CMake builds the
-application, its libraries and the fixed-memory image generator. The optional
-`nassp_erasable INPUT OUTPUT` utility converts a NASSP AGC memory block into a
-raw erasable-memory image. Licensing notices are at the project root.
-The `.clang-format` file defines the formatting style.
 
 The mission presets and genuine onboard AGC diagnostic programs remain
 available. Development-only test executables, oracle data and automated
