@@ -1,0 +1,238 @@
+/**********************************************************************
+ * FILE NAME: state.c
+ *
+ * PURPOSE:
+ *   guid-landing lane: erasable storage shared by the landing, abort,
+ *   ascent, throttle and display files, plus the basic-language idioms
+ *   (PHASCHNG, FASTCHNG, DV, MP, AD, DAS on stored words) they all use.
+ *   The AGC keeps these quantities in EBANK 5/6/7 erasables (the
+ *   "unswitched for lunar landing" overlays). They are lane-private:
+ *   other lanes reach them only through the accessors below.
+ *
+ * AGC SOURCE:
+ *   Luminary099 ERASABLE_ASSIGNMENTS.agc (landing overlays);
+ *   LUNAR_LANDING_GUIDANCE_EQUATIONS.agc p. 826 (FASTCHNG)
+ *
+ * EXTERNAL VARIABLES:
+ *   lm_pad, lm_ldg, lm_thr, lm_asc (file static, through accessors)
+ *
+ * EXTERNAL REFERENCES:
+ *   agc_phase_change, agc_time_now_cs, agc_chan_read, agc_dp_high,
+ *   agc_dp_low
+ *
+ * ABNORMAL TERMINATION CONDITIONS, ALARMS:
+ *   none; out-of-range arguments are reported by AGC_ASSERT
+ **********************************************************************/
+#include <string.h>
+
+#include "AgcCoreAssertion.h"
+#include "AgcCoreChannels.h"
+#include "AgcCoreInterpWords.h"
+#include "AgcCoreState.h"
+#include "AgcExecExec.h"
+#include "AgcLmLanding.h"
+#include "FlightLmLandingInternal.h"
+
+static agc_lm_pad_t lm_pad; /* W-matrix overlay pad loads, EBANK 5     */
+static agc_lm_ldg_t lm_ldg; /* landing guidance erasables, EBANK 7     */
+static agc_lm_thr_t lm_thr; /* throttle erasables, EBANK 7             */
+static agc_lm_asc_t lm_asc; /* ascent guidance erasables, EBANK 7      */
+
+#define LM_FASTCHNG_CODE 05023u /* group 3 phase of LUNLAND (OCT 05023) */
+#define LM_WORD 16384           /* 2^14: weight of the major word       */
+
+/**********************************************************************
+ * AGC: none (accessor) -- the W-matrix overlay pad loads (EBANK 5)
+ *
+ * RETURNS: agc_lm_pad_t * -- the lane's pad-load block, never NULL
+ **********************************************************************/
+agc_lm_pad_t* agc_lm_pad(void)
+{
+    return (&lm_pad);
+}
+
+/**********************************************************************
+ * AGC: none (accessor) -- the landing guidance erasables (EBANK 7)
+ *
+ * RETURNS: agc_lm_ldg_t * -- the lane's landing block, never NULL
+ **********************************************************************/
+agc_lm_ldg_t* agc_lm_ldg(void)
+{
+    return (&lm_ldg);
+}
+
+/**********************************************************************
+ * AGC: none (accessor) -- the throttle erasables (EBANK 7)
+ *
+ * RETURNS: agc_lm_thr_t * -- the lane's throttle block, never NULL
+ **********************************************************************/
+agc_lm_thr_t* agc_lm_thr(void)
+{
+    return (&lm_thr);
+}
+
+/**********************************************************************
+ * AGC: none (accessor) -- the ascent and abort guidance erasables
+ *
+ * RETURNS: agc_lm_asc_t * -- the lane's ascent block, never NULL
+ **********************************************************************/
+agc_lm_asc_t* agc_lm_asc(void)
+{
+    return (&lm_asc);
+}
+
+/**********************************************************************
+ * AGC: none -- fresh start of the lane's erasables (the AGC leaves them
+ * as they were; this is for tests and the sim harness)
+ **********************************************************************/
+void agc_lm_landing_reset(void)
+{
+    (void)memset(&lm_pad, 0, sizeof(lm_pad)); /* memset returns its first argument */
+    (void)memset(&lm_ldg, 0, sizeof(lm_ldg)); /* memset returns its first argument */
+    (void)memset(&lm_thr, 0, sizeof(lm_thr)); /* memset returns its first argument */
+    (void)memset(&lm_asc, 0, sizeof(lm_asc)); /* memset returns its first argument */
+    lm_ldg.wchphase = AGC_LM_PHASE_IGNALG;
+}
+
+/**********************************************************************
+ * PHASCHNG (PHASE_TABLE_MAINTENANCE.agc) -- the low octal digit of the
+ * code word is the restart group; the full code goes to the executive so
+ * the restart tables see the phase the AGC would have stored
+ *
+ * ARGUMENTS:
+ *   octal_code  uint16_t  I  PHASCHNG code word (OCT TPAGG), 15 bits
+ **********************************************************************/
+void agc_lm_phaschng(uint16_t octal_code)
+{
+    agc_phase_change(octal_code);
+}
+
+/**********************************************************************
+ * FASTCHNG (LUNAR_LANDING_GUIDANCE_EQUATIONS.agc p. 826) -- specialised
+ * PHASCHNG that stores the caller's address as the group 3 restart
+ * point. DEVIATION: C cannot restart in the middle of a function, so
+ * group 3 is re-armed at the LUNLAND phase; a restart repeats the
+ * guidance pass.
+ **********************************************************************/
+void agc_lm_fastchng(void)
+{
+    agc_phase_change(LM_FASTCHNG_CODE);
+}
+
+/**********************************************************************
+ * AGC: none (TIME1 counter) -- low 14 bits of the centisecond clock
+ * (TIME1 wraps every 163.84 s into TIME2)
+ *
+ * RETURNS: agc_sp_t -- TIME1, cs, 0..POSMAX (unscaled)
+ **********************************************************************/
+agc_sp_t agc_lm_time1(void)
+{
+    uint32_t t = agc_time_now_cs();        /* TIME2,TIME1, cs */
+    agc_sp_t t1 = (agc_sp_t)(t & 0x3FFFu); /* TIME1, cs, unscaled */
+
+    return (t1);
+}
+
+/**********************************************************************
+ * AGC: none (DV instruction) -- divide the DP fraction (A,L) by the SP
+ * fraction in K. With dividend v/2^28 and divisor d/2^14 the quotient
+ * word is v/d, truncated toward zero as the hardware does. The AGC
+ * result is meaningless when |dividend| >= |divisor|; asserted and
+ * saturated here.
+ *
+ * ARGUMENTS:
+ *   dividend  agc_dp_t  I  A,L, any DP scale 2^S
+ *   divisor   agc_sp_t  I  K, scale 2^D, non-zero
+ *
+ * RETURNS: agc_sp_t -- quotient, scale 2^(S-D)
+ **********************************************************************/
+agc_sp_t agc_lm_dv(agc_dp_t dividend, agc_sp_t divisor)
+{
+    if (divisor == 0)
+    { /* |dividend| >= |divisor|: DV leaves a meaningless quotient */
+        return ((dividend >= 0) ? AGC_SP_MAX : AGC_SP_MIN); /* by sign */
+    }
+
+    int32_t q = dividend / (int32_t)divisor; /* quotient, 2^(S-D)   */
+
+    if (!AGC_ASSERT(q <= AGC_SP_MAX && q >= AGC_SP_MIN))
+    { /* |dividend| >= |divisor|: the hardware result is meaningless */
+        q = (q > 0) ? AGC_SP_MAX : AGC_SP_MIN; /* saturate by sign   */
+    }
+
+    return ((agc_sp_t)q);
+}
+
+/**********************************************************************
+ * AGC: none (MP instruction) -- product of two words, keeping the high
+ * word (what most basic-language callers use)
+ *
+ * ARGUMENTS:
+ *   a  agc_sp_t  I  multiplicand, scale 2^A
+ *   b  agc_sp_t  I  multiplier, scale 2^B
+ *
+ * RETURNS: agc_sp_t -- high word of a*b, scale 2^(A+B), truncated
+ **********************************************************************/
+agc_sp_t agc_lm_mp_hi(agc_sp_t a, agc_sp_t b)
+{
+    int32_t p = (int32_t)a * (int32_t)b; /* DP product, 2^-28 units */
+    int32_t hi = p / LM_WORD;            /* truncate toward zero    */
+
+    return ((agc_sp_t)hi);
+}
+
+/**********************************************************************
+ * AGC: none (AD instruction, then TS/XCH/ADS of A) -- word sum as the
+ * AGC stores it: an overflowing 16-bit A is overflow-corrected, i.e.
+ * the sum wraps modulo 2^14 (16383 + 1 -> +0). The callers in this lane
+ * never overflow on valid data; the assertion flags it if they do.
+ *
+ * ARGUMENTS:
+ *   a  agc_sp_t  I  augend, any scale 2^S
+ *   b  agc_sp_t  I  addend, same scale 2^S
+ *
+ * RETURNS: agc_sp_t -- a + b, scale 2^S, wrapped like the AGC
+ **********************************************************************/
+agc_sp_t agc_lm_ad(agc_sp_t a, agc_sp_t b)
+{
+    int32_t s = (int32_t)a + (int32_t)b; /* sum in the 16-bit A, 2^S */
+
+    if (!AGC_ASSERT(s <= AGC_SP_MAX && s >= AGC_SP_MIN))
+    { /* overflow-corrected store: drop the overflow bit           */
+        s = (s > 0) ? s - LM_WORD : s + LM_WORD; /* by overflow sign */
+    }
+
+    return ((agc_sp_t)s);
+}
+
+/**********************************************************************
+ * AGC: none (DAS instruction) -- DAS where the caller guarantees that
+ * the sum does not overflow (asserted)
+ *
+ * ARGUMENTS:
+ *   x  agc_dp_words_t  I  augend words, scale 2^S
+ *   y  agc_dp_words_t  I  addend words, same scale
+ *
+ * RETURNS: agc_dp_words_t -- sum words, scale 2^S
+ **********************************************************************/
+agc_dp_words_t agc_lm_das(agc_dp_words_t x, agc_dp_words_t y)
+{
+    int ovf = 0; /* net overflow, not used: the caller's sum cannot overflow */
+
+    return (agc_dp_words_das(x, y, &ovf));
+}
+
+/**********************************************************************
+ * AGC: none (channels 30-33 are inverted) -- true when a discrete is
+ * present, i.e. its bit reads 0
+ *
+ * ARGUMENTS:
+ *   chan  int       I  channel 030..033
+ *   bit   uint16_t  I  bit mask of the discrete, non-zero
+ *
+ * RETURNS: bool -- true when the signal is present
+ **********************************************************************/
+bool agc_lm_chan_bit_present(int chan, uint16_t bit)
+{
+    return ((agc_chan_read(chan) & bit) == 0u);
+}

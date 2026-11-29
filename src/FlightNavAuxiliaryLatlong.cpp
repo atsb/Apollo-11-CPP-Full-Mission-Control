@@ -1,0 +1,404 @@
+/**********************************************************************
+ * FILE NAME: latlong.c
+ *
+ * PURPOSE:
+ *   LATITUDE LONGITUDE SUBROUTINES.  LAT-LONG converts a position vector
+ *   at a given time to geodetic latitude, longitude and altitude over the
+ *   earth (pad radius or Fischer ellipsoid) or the moon (504RM or the
+ *   landing-site radius |RLS|); LALOTORV is the inverse.  Also SETGAMMA,
+ *   GETERAD, SETRE, ARCTAN and the LAT/LONG/ALT erasable store.
+ *
+ * AGC SOURCE:
+ *   Comanche055 LATITUDE_LONGITUDE_SUBROUTINES.agc pp. 1236-1242
+ *     (LAT-LONG, LALOTORV, GETERAD, ARCTAN, SETGAMMA, SETRE)
+ *   Luminary099 LATITUDE_LONGITUDE_SUBROUTINES.agc (identical; its ERAD
+ *     and 504RM live in CONTROLLED_CONSTANTS.agc with the same values)
+ *
+ * EXTERNAL VARIABLES:  (AGC erasables)
+ *   Name          Type           I/O  Scale     Description
+ *   ------------  -------------  ---  --------  ----------------------
+ *   LAT,LONG,ALT  agc_latlong_t  I/O  2^0 rev,  noun 43 store, module
+ *                                     2^29 m    static g_latlong
+ *   RLS           agc_vec_t      I    2^27 m    via the pad argument
+ *
+ * EXTERNAL REFERENCES:
+ *   Name                  Description
+ *   --------------------  ------------------------------------------
+ *   agc_planet_r_to_rp    R-TO-RP: reference to planet-fixed frame
+ *   agc_planet_rp_to_r    RP-TO-R: planet-fixed to reference frame
+ *   agc_dp_asin, agc_tp_sqrt, agc_vec_unit  interpretive ops (interp.h)
+ *
+ * ABNORMAL TERMINATION CONDITIONS, ALARMS:
+ *   No alarms.  AGC_STATUS_BAD_ARG on NULL or out-of-range inputs; the
+ *   status of R-TO-RP / RP-TO-R is passed through.
+ *
+ * ASSUMPTIONS, CONSTRAINTS, RESTRICTIONS:
+ *   Called in job context by the programs (P21, P22, P23, P68, LLASRD).
+ *   Constants computed by MIT with A = 6378166 m, B = 6356784 m (Fischer
+ *   1960 ellipsoid).
+ *
+ * NOTES:
+ *   ARCTAN's SR1 ASIN takes the shifted-out bit in MPAC+2 into ARCSIN's
+ *   SQRTSUB, and GETERAD's BDSU leaves words that may disagree in sign:
+ *   both run on the MPAC words (interp_words.h), bit-exact
+ *   (review-nav-aux finding 5).
+ *
+ * ALGORITHM:
+ *   LAT-LONG: RP = R-TO-RP(R), unit RP; LAT = atan(z / (GAMMA |xy|)),
+ *   LONG = atan(y / x), ALT = |R| - ERADM.  LALOTORV reverses the steps.
+ **********************************************************************/
+#include <stddef.h>
+
+#include "AgcCoreInterpWords.h"
+#include "AgcNavAuxiliary.h"
+
+/* B2XSC 2DEC .0179450689, oct 00446 00305: B^2, scale 2^51 m^2.          */
+static const agc_dp_t B2XSC = 4817093; /* B^2, 2^51 m^2       */
+
+/* B2/A2 2DEC .9933064884 B-1, oct 17711 05254: GAMMA = B^2/A^2, 2^1.     */
+static const agc_dp_t B2_A2 = 133319340; /* GAMMA, scale 2^1    */
+
+/* EE 2DEC 6.6935116 E-3, oct 00155 25250: 1 - B^2/A^2, scale 2^0.        */
+static const agc_dp_t EE = 1796776; /* e^2, scale 2^0      */
+
+/* ERAD 2DEC 6373338 B-29, oct 00302 17755: pad 37-B radius, 2^29 m.      */
+static const agc_dp_t ERAD = 3186669; /* pad radius, 2^29 m  */
+
+/* 504RM 2DEC 1738090 B-29, oct 00065 01265: moon radius, scale 2^29 m.   */
+static const agc_dp_t RM504 = 869045; /* moon radius, 2^29 m */
+
+/* LAT, LONG, ALT (both ropes, noun 43; the CM's LANDLAT/LANDLONG/LANDALT
+ * EQUALS them): the erasables LAT-LONG writes and LALOTORV reads, kept
+ * here for the programs that hand them to the display (P21, P22, P23,
+ * LLASRD, P68). ERADM is not part of the store.  Scale 2^0 rev, 2^29 m. */
+static agc_latlong_t g_latlong; /* LAT, LONG, ALT store */
+
+/**********************************************************************
+ * AGC: LAT-LONG / ARCTAN p. 1240 (DLOAD DSQ / PDDL DSQ / DAD)
+ *   -- a^2 + b^2 as the AGC forms it before SQRT
+ *
+ * FUNCTION NAME: sum_of_squares
+ *
+ * ARGUMENTS:
+ *   Argument  Type            I/O  Description (scale)
+ *   --------  --------------  ---  ------------------------------------
+ *   ip        agc_interp_t *  I/O  interpreter state (overflow)
+ *   a         agc_dp_t        I    first term, scale 2^s
+ *   b         agc_dp_t        I    second term, scale 2^s
+ *
+ * RETURNS: agc_tp_t -- a^2 + b^2, scale 2^2s.  The first square is pushed
+ *          as DP (top two words), the second stays a TP in MPAC and DAD
+ *          adds the DP to its top words, so SQRT sees MPAC+2 of b^2 only.
+ **********************************************************************/
+static agc_tp_t sum_of_squares(agc_interp_t* ip, agc_dp_t a, agc_dp_t b)
+{
+    agc_tp_t a2 = agc_tp_from_dp(agc_dp_sq(a)); /* pushed DP, 2^2s */
+
+    return (agc_tp_add(ip, agc_dp_sq_tp(b), a2));
+}
+
+/**********************************************************************
+ * SETGAMMA (LATITUDE_LONGITUDE_SUBROUTINES.agc p. 1241, label SETGAMMA)
+ *   -- flattening ratio for the earth or the moon
+ *
+ * FUNCTION NAME: agc_latlong_setgamma
+ *
+ * ARGUMENTS:
+ *   Argument  Type  I/O  Description (scale)
+ *   --------  ----  ---  ------------------------------------
+ *   lunar     bool  I    LUNAFLAG: true = moon, false = earth
+ *
+ * RETURNS: agc_dp_t -- GAMRP, scale 2^1: B^2/A^2 for the earth, 1 (1B1 =
+ *          DP1/2) for the moon
+ **********************************************************************/
+static agc_dp_t agc_latlong_setgamma(bool lunar)
+{
+    agc_dp_t gamrp = B2_A2; /* GAMRP, scale 2^1  */
+
+    if (lunar)
+    {
+        gamrp = AGC_DP_HALF; /* 1B1: sphere */
+    }
+
+    return (gamrp);
+}
+
+/**********************************************************************
+ * GETERAD (LATITUDE_LONGITUDE_SUBROUTINES.agc p. 1239, label GETERAD)
+ *   -- Fischer ellipsoid radius R = B / sqrt(1 - EE cos^2 L)
+ *
+ * FUNCTION NAME: agc_latlong_geterad
+ *
+ * ARGUMENTS:
+ *   Argument      Type            I/O  Description (scale)
+ *   ------------  --------------  ---  ------------------------------
+ *   ip            agc_interp_t *  I/O  interpreter state (overflow)
+ *   half_sin_lat  agc_dp_t        I    1/2 sin L, L geocentric
+ *                                      (ALPHAV +4), scale 2^1
+ *
+ * RETURNS: agc_dp_t -- ERADM, scale 2^29 m (ERAD on bad input)
+ **********************************************************************/
+agc_dp_t agc_latlong_geterad(agc_interp_t* ip, agc_dp_t half_sin_lat)
+{
+    /* On the MPAC words: DSQ leaves the TP square, SL1 shifts all three
+     * words, the BDSUs leave words that may disagree in sign and DMPR,
+     * BDDV and SQRT read them as stored.                                  */
+    const agc_dp_words_t half = agc_dp_to_words(AGC_DP_HALF); /* DP1/2 */
+    agc_tp_words_t m =
+        agc_mpac_dsq(agc_mpac_dload(agc_dp_to_words(half_sin_lat))); /* DSQ: sin^2/4, 2^2 */
+
+    m = agc_mpac_bdsu(ip, agc_mpac_shift(ip, m, 1), half); /* SL1 BDSU DP1/2: cos^2/2, 2^0 */
+    m = agc_mpac_dmpr(ip, m, agc_dp_to_words(EE));         /* DMPR EE           */
+    m = agc_mpac_bdsu(ip, m, half);                        /* BDSU DP1/2, 2^0   */
+    m = agc_mpac_bddv(ip, m, agc_dp_to_words(B2XSC));      /* BDDV B2XSC, 2^51 m^2 */
+    m = agc_mpac_shift_round(ip, agc_mpac_sqrt(m), -4);    /* SQRT SR4R, 2^29 m */
+
+    return (agc_dp_from_words(agc_mpac_store(m)));
+}
+
+/**********************************************************************
+ * SETRE (LATITUDE_LONGITUDE_SUBROUTINES.agc p. 1242, label SETRE)
+ *   -- choose the planet radius ERADM
+ *
+ * FUNCTION NAME: agc_latlong_setre
+ *
+ * ARGUMENTS:
+ *   Argument      Type                          I/O  Description (scale)
+ *   ------------  ----------------------------  ---  ------------------
+ *   ip            agc_interp_t *                I/O  interpreter state
+ *   pad           const agc_navaux_padload_t *  I    pad load (RLS 2^27 m)
+ *   opt           agc_latlong_opt_t             I    LUNAFLAG, ERADFLAG
+ *   half_sin_lat  agc_dp_t                      I    1/2 sin L, 2^1
+ *   eradm         agc_dp_t *                    O    ERADM, 2^29 m
+ *
+ * RETURNS: none. Earth: ERADFLAG = 0 -> ERAD, 1 -> GETERAD. Moon:
+ *          ERADFLAG = 1 -> 504RM, 0 -> |RLS| (TSTRLSRM, SR2R).
+ **********************************************************************/
+void agc_latlong_setre(agc_interp_t* ip, const agc_navaux_padload_t* pad, agc_latlong_opt_t opt,
+                       agc_dp_t half_sin_lat, agc_dp_t* eradm)
+{
+    if (opt.lunar && opt.erad)
+    {
+        *eradm = RM504;
+    }
+    else if (opt.lunar)
+    {
+        *eradm = agc_dp_shr_round(agc_vec_abval(ip, pad->rls), 2); /* |RLS| */
+    }
+    else if (opt.erad)
+    {
+        *eradm = agc_latlong_geterad(ip, half_sin_lat);
+    }
+    else
+    {
+        *eradm = ERAD;
+    }
+}
+
+/**********************************************************************
+ * ARCTAN (LATITUDE_LONGITUDE_SUBROUTINES.agc p. 1240, label ARCTAN)
+ *   -- THETA = atan2(SINTH, COSTH)
+ *
+ * FUNCTION NAME: agc_latlong_arctan_words
+ *
+ * ARGUMENTS:
+ *   Argument  Type            I/O  Description (scale)
+ *   --------  --------------  ---  ------------------------------------
+ *   ip        agc_interp_t *  I/O  interpreter state (overflow)
+ *   sinth     agc_dp_t        I    SINTH, scale 2^1
+ *   costh     agc_dp_t        I    COSTH, scale 2^1
+ *
+ * RETURNS: agc_dp_words_t -- THETA, revs scale 2^0 in [-1/2, +1/2]; 0/0 gives
+ *          0; |sin/r| >= 1 (DDV overflow) gives +-1/4
+ **********************************************************************/
+agc_dp_words_t agc_latlong_arctan_words(agc_interp_t* ip, agc_dp_t sinth, agc_dp_t costh)
+{
+    agc_interp_clear_ovf(ip);                       /* BOV CLROVFLW   */
+    agc_tp_t r2 = sum_of_squares(ip, sinth, costh); /* r^2, scale 2^2 */
+
+    if (agc_tp_to_dp(r2) == 0)
+    {
+        return agc_dp_to_words(0); /* ARCTANXX: 0/0  */
+    }
+
+    /* SQRT BDDV SINTH: the quotient leaves MPAC+2; SR1 shifts the low bit
+     * of MPAC+1 into MPAC+2 and ASIN (ACOSST2: DCS, AD HALF, SQRTSUB)
+     * takes that word into its square root, so the steps run on the
+     * MPAC words.                                                        */
+    agc_tp_words_t m = agc_mpac_dload(agc_dp_to_words(agc_tp_sqrt(r2))); /* SQRT, 2^1 */
+
+    m = agc_mpac_bddv(ip, m, agc_dp_to_words(sinth)); /* BDDV SINTH: sin, 2^0 */
+
+    if (agc_interp_test_ovf(ip))
+    {
+        return agc_dp_to_words(agc_dp_sign(AGC_DP_QUARTER, sinth)); /* ATAN=90        */
+    }
+
+    m = agc_mpac_asin(ip, agc_mpac_shift(ip, m, -1)); /* SR1 ASIN, 2^0 rev */
+
+    const agc_dp_words_t theta = agc_mpac_store(m);
+
+    if (costh >= 0)
+    {
+        return theta;
+    }
+
+    // Preserve the word pair through the quadrant correction and 1STO2S.
+    const auto neg = agc_mpac_dcomp(agc_mpac_dload(theta));
+    const auto half = agc_dp_to_words(AGC_DP_HALF);
+    const bool nonnegative = agc_dp_from_words(agc_mpac_store(neg)) >= 0;
+    return agc_mpac_store(nonnegative ? agc_mpac_dsu(ip, neg, half) : agc_mpac_dad(ip, neg, half));
+} /* agc_latlong_arctan_words */
+
+agc_dp_t agc_latlong_arctan(agc_interp_t* ip, agc_dp_t sinth, agc_dp_t costh)
+{
+    return agc_dp_from_words(agc_latlong_arctan_words(ip, sinth, costh));
+}
+
+/**********************************************************************
+ * LAT-LONG (LATITUDE_LONGITUDE_SUBROUTINES.agc pp. 1236-1237, label
+ *   LAT-LONG) -- position vector to latitude, longitude, altitude
+ *
+ * FUNCTION NAME: agc_latlong_from_r
+ *
+ * ARGUMENTS:
+ *   Argument  Type                          I/O  Description (scale)
+ *   --------  ----------------------------  ---  ----------------------
+ *   ip        agc_interp_t *                I/O  interpreter state
+ *   pad       const agc_navaux_padload_t *  I    pad load
+ *   opt       agc_latlong_opt_t             I    LUNAFLAG, ERADFLAG
+ *   r         agc_vec_t                     I    R (ALPHAV), 2^29 m
+ *   t_cs      agc_dp_t                      I    time, scale 2^28 cs
+ *   out       agc_latlong_t *               O    LAT, LONG 2^0 rev;
+ *                                                ALT, ERADM 2^29 m
+ *
+ * RETURNS: agc_status_t -- AGC_STATUS_OK, AGC_STATUS_BAD_ARG, or the
+ *          status of R-TO-RP / SETRE.  The geodetic latitude uses
+ *          tan(LAT) = sin(Lc) / (GAMMA cos(Lc)).
+ **********************************************************************/
+agc_status_t agc_latlong_from_r(agc_interp_t* ip, const agc_navaux_padload_t* pad,
+                                agc_latlong_opt_t opt, agc_vec_t r, agc_dp_t t_cs,
+                                agc_latlong_t* out)
+{
+    agc_dp_t alpham = agc_vec_abval(ip, r);                                 /* ALPHAM 2^29 m  */
+    agc_vec_t rp;                                                           /* RP, 2^29 m     */
+    agc_status_t st = agc_planet_r_to_rp(ip, pad, opt.lunar, r, t_cs, &rp); /* returned */
+
+    if (st != AGC_STATUS_OK)
+    {
+        return (st);
+    }
+
+    agc_vec_t alphav = agc_vec_unit(ip, rp, NULL, NULL); /* unit RP 2^1    */
+    agc_dp_t gamrp = agc_latlong_setgamma(opt.lunar);    /* GAMRP, 2^1 */
+
+    agc_latlong_setre(ip, pad, opt, alphav.c[2], &out->eradm);
+
+    agc_dp_t costh =
+        agc_tp_sqrt(sum_of_squares(ip, alphav.c[0], alphav.c[1])); /* cos Lc, scale 2^1 */
+
+    /* DMP SL1R: shift the TP product, then round once.                     */
+    costh = agc_tp_round(ip, agc_tp_shift(ip, agc_dp_mul_tp(costh, gamrp), 1));
+    out->lat = agc_latlong_arctan(ip, alphav.c[2], costh);
+    out->lon = agc_latlong_arctan(ip, alphav.c[1], alphav.c[0]);
+    out->alt = agc_dp_sub(ip, alpham, out->eradm);
+
+    return (AGC_STATUS_OK);
+} /* agc_latlong_from_r */
+
+/**********************************************************************
+ * LALOTORV (LATITUDE_LONGITUDE_SUBROUTINES.agc pp. 1238-1239, label
+ *   LALOTORV) -- latitude, longitude, altitude to a position vector
+ *
+ * FUNCTION NAME: agc_latlong_to_r
+ *
+ * ARGUMENTS:
+ *   Argument   Type                          I/O  Description (scale)
+ *   ---------  ----------------------------  ---  ---------------------
+ *   ip         agc_interp_t *                I/O  interpreter state
+ *   pad        const agc_navaux_padload_t *  I    pad load
+ *   opt        agc_latlong_opt_t             I    LUNAFLAG, ERADFLAG
+ *   in         const agc_latlong_t *         I    LAT, LONG 2^0 rev,
+ *                                                 ALT 2^29 m
+ *   t_cs       agc_dp_t                      I    time, scale 2^28 cs
+ *   r          agc_vec_t *                   O    R, scale 2^29 m
+ *   out_eradm  agc_dp_t *                    O    ERADM 2^29 m, or NULL
+ *
+ * RETURNS: agc_status_t -- AGC_STATUS_OK, AGC_STATUS_BAD_ARG, or the
+ *          status of SETRE / RP-TO-R.  Unit RP = UNIT(cos LONG cos LAT,
+ *          sin LONG cos LAT, GAMMA sin LAT); R = (ERADM + ALT) * RP-TO-R.
+ **********************************************************************/
+agc_status_t agc_latlong_to_r(agc_interp_t* ip, const agc_navaux_padload_t* pad,
+                              agc_latlong_opt_t opt, const agc_latlong_t* in, agc_dp_t t_cs,
+                              agc_vec_t* r, agc_dp_t* out_eradm)
+{
+    agc_dp_t gamrp = agc_latlong_setgamma(opt.lunar); /* GAMRP 2^1 */
+    agc_dp_t clat = agc_dp_cos(in->lat);              /* scale 2^1 */
+    agc_dp_t slat = agc_dp_sin(in->lat);              /* scale 2^1 */
+    agc_dp_t z = agc_dp_mul(ip, slat, gamrp);         /* scale 2^2 */
+    agc_dp_t y = agc_dp_sin(in->lon);                 /* RP y, 2^2 after DMP */
+    agc_dp_t x = agc_dp_cos(in->lon);                 /* RP x, 2^2 after DMP */
+    agc_vec_t urp = agc_vec_zero();                   /* unit RP 2^1 */
+    agc_dp_t eradm = 0;                               /* 2^29 m    */
+    agc_vec_t ur = agc_vec_zero();                    /* 2^1       */
+
+    y = agc_dp_mul(ip, y, clat);
+    x = agc_dp_mul(ip, x, clat);
+    urp = agc_vec_make(x, y, z);
+    urp = agc_vec_unit(ip, urp, NULL, NULL); /* UNIT, scale 2^1 */
+    agc_latlong_setre(ip, pad, opt, urp.c[2], &eradm);
+    agc_status_t st = agc_planet_rp_to_r(ip, pad, opt.lunar, urp, t_cs, &ur); /* returned */
+
+    if (st != AGC_STATUS_OK)
+    {
+        return (st);
+    }
+
+    agc_dp_t rad = agc_dp_add(ip, eradm, in->alt); /* RE + ALT 2^29 m */
+
+    *r = agc_vec_shl(ip, agc_vec_scale(ip, ur, rad), 1); /* VXSC VSL1      */
+
+    if (out_eradm != NULL)
+    {
+        *out_eradm = eradm;
+    }
+
+    return (AGC_STATUS_OK);
+} /* agc_latlong_to_r */
+
+/**********************************************************************
+ * AGC: none (store for LAT, LONG, ALT, noun 43) -- set the erasables
+ *
+ * FUNCTION NAME: agc_navaux_set_latlong
+ *
+ * ARGUMENTS:
+ *   Argument  Type                   I/O  Description (scale)
+ *   --------  ---------------------  ---  -------------------------------
+ *   ll        const agc_latlong_t *  I    LAT, LONG 2^0 rev, ALT 2^29 m
+ *
+ * RETURNS: none
+ **********************************************************************/
+void agc_navaux_set_latlong(const agc_latlong_t* ll)
+{
+    g_latlong.lat = ll->lat;
+    g_latlong.lon = ll->lon;
+    g_latlong.alt = ll->alt;
+}
+
+/**********************************************************************
+ * AGC: none (store for LAT, LONG, ALT, noun 43) -- read the erasables
+ *
+ * FUNCTION NAME: agc_navaux_get_latlong
+ *
+ * ARGUMENTS:
+ *   Argument  Type             I/O  Description (scale)
+ *   --------  ---------------  ---  ---------------------------------
+ *   ll        agc_latlong_t *  O    LAT, LONG 2^0 rev, ALT 2^29 m
+ *                                   (eradm copied as stored, 0)
+ *
+ * RETURNS: none
+ **********************************************************************/
+void agc_navaux_get_latlong(agc_latlong_t* ll)
+{
+    *ll = g_latlong;
+}

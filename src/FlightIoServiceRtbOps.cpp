@@ -1,0 +1,540 @@
+/**********************************************************************
+ * FILE NAME: rtb_ops.c
+ *
+ * PURPOSE:
+ *   The RTB ("return to basic") op codes: basic-language routines that
+ *   interpretive code calls with "RTB name" to work on MPAC.
+ *
+ * AGC SOURCE:
+ *   Luminary099 RTB_OP_CODES.agc pp.1397-1402  (LOADTIME, CDULOGIC,
+ *   SGNAGREE, 1STO2S, V1STO2S, 2V1STO2S, 1TO2SUB, CDUINC, PULSEIMU,
+ *   SIGNMPAC, NORMUNIT, NORMUNX1, VECSGNAG)
+ *   Comanche055 RT8_OP_CODES.agc  (the same plus READPIPS, INCRCDUS,
+ *   TRANSP1/TRANSP2). QUALITY1/QUALITY2 (Comanche RT8_OP_CODES, Luminary
+ *   ORBITAL_INTEGRATION) are translated on the MPAC words in
+ *   src/nav/integration/orbital_integration.c (lunar_j22_term).
+ *
+ * EXTERNAL VARIABLES:
+ *   (AGC erasables reached through accessors)
+ *   Name         Type      I/O  Scale     Description
+ *   -----------  --------  ---  --------  -------------------------------
+ *   TIME2,TIME1  uint32_t  I    cs        agc_time_now_cs()
+ *   PIPAX/Y/Z    agc_sp_t  I    pulses    agc_erase_pipax() ...
+ *
+ * EXTERNAL REFERENCES:
+ *   Name           Description
+ *   -------------  -------------------------------------------------
+ *   agc_vec_unit   UNIT +1 (NORMUNIT ends there)
+ *   agc_imu_pulse  IMUPULSE (PULSEIMU)
+ *
+ * ABNORMAL TERMINATION CONDITIONS, ALARMS:
+ *   None in the AGC.  agc_rtb_pulseimu passes IMUPULSE's status (BUSY
+ *   when the gyros are in use).
+ *
+ * ASSUMPTIONS, CONSTRAINTS, RESTRICTIONS:
+ *   Both vehicles; called from interpretive code (job context).
+ *
+ * NOTES:
+ *   In the AGC an interpretive program says "RTB  name" and the routine
+ *   runs in basic language on MPAC, then returns through DANZIG.  In
+ *   apollo-c each RTB op code is a plain C function that takes the MPAC
+ *   contents as arguments and returns the new MPAC contents.  The
+ *   interpreter "mode" (SP/DP/TP/vector) set by DANZIG, NEWMODE, TPMODE,
+ *   VMODE and DPMODE becomes the C return type.
+ *
+ *   Number model (docs/TRANSLATION_GUIDE.md section 1): agc_dp_t holds a
+ *   DP fraction as one two's-complement integer, so a DP value always
+ *   has its two words in sign agreement.  The routines that exist only
+ *   to force sign agreement (SGNAGREE/TPAGREE, VECSGNAG/VECAGREE)
+ *   therefore operate on an explicit word-level MPAC image,
+ *   agc_mpac_tp_t, where disagreement can be expressed.
+ *
+ *   CDU angles are kept by the hardware as 15-bit two's-complement
+ *   patterns scaled in half-revolutions (bit 15 = -180 deg).  They are
+ *   passed here as the raw uint16_t channel/counter pattern, never as
+ *   agc_sp_t.
+ *
+ *   Not here: 1/PIPA (IMU_COMPENSATION_PACKAGE.agc, imu lane) and
+ *   FORMDEG (not present in either Apollo 11 rope; listed in the
+ *   assignment by mistake).
+ **********************************************************************/
+#include <stddef.h>
+
+#include "AgcCoreInterp.h"
+#include "AgcCoreState.h"
+#include "AgcExecExec.h"
+#include "AgcImuImu.h"
+#include "AgcIoService.h"
+
+#define SP_RANGE 040000         /* 2^14: weight of one SP word          */
+#define CDU_MODULUS 0100000     /* 2^15: two's-complement CDU modulus   */
+#define CDU_MASK 077777         /* 15-bit pattern mask                  */
+#define CDU_SIGN 040000         /* bit 15 of a CDU pattern              */
+#define DP_TIME_MASK 0x0FFFFFFF /* TIME2,TIME1 are 28 bits              */
+#define NORMUNIT_SHIFT 13       /* THIRTEEN: NORMUNIT left shift        */
+#define NORMUNIT_FACTOR 8193    /* 2^13 + 1, see NORMUNIT below         */
+
+/**********************************************************************
+ * AGC: none (the CCS/AD ONE/COM conversions in CDUINC, RTB_OP_CODES.agc
+ * p.1398) -- a 15-bit two's-complement CDU pattern as a signed count
+ *
+ * ARGUMENTS:
+ *   pattern  uint16_t  I   CDU pattern, 15 bits, 2's complement, 2^0 pi
+ *
+ * RETURNS: the angle in units of 2^-14 half-revolution, -16384..+16383
+ **********************************************************************/
+static int32_t cdu_pattern_value(uint16_t pattern)
+{
+    uint16_t p = (uint16_t)(pattern & CDU_MASK); /* 15-bit pattern */
+    int32_t v = (int32_t)p;                      /* count, 2^-14 half-rev */
+
+    if ((p & CDU_SIGN) != 0u)
+    {
+        v -= (int32_t)CDU_MODULUS;
+    }
+
+    return (v);
+}
+
+/**********************************************************************
+ * AGC: none (LIMITS correction in 1TO2SUB / CDUINC, RTB_OP_CODES.agc
+ * p.1398) -- reduce a signed count to the 15-bit two's-complement pattern
+ * (angle modulo 360 deg)
+ *
+ * ARGUMENTS:
+ *   v  int32_t  I   angle in units of 2^-14 half-revolution, |v| < 2^17
+ *
+ * RETURNS: the 15-bit pattern
+ **********************************************************************/
+static uint16_t cdu_value_pattern(int32_t v)
+{
+    int32_t m = v % (int32_t)CDU_MODULUS; /* pattern value, 2^-14 half-rev */
+
+    if (m < 0)
+    {
+        m += (int32_t)CDU_MODULUS;
+    }
+
+    return ((uint16_t)m);
+}
+
+/**********************************************************************
+ * LOADTIME (RTB_OP_CODES.agc p.1397): load TIME2,TIME1 into MPAC.
+ * Result: centiseconds, scaled 2^28 cs (the raw DP integer is the count).
+ *
+ * RETURNS: TIME2,TIME1 in centiseconds (DP, 2^28 cs)
+ **********************************************************************/
+agc_dp_t agc_rtb_loadtime(void)
+{
+    uint32_t t = agc_time_now_cs(); /* TIME2,TIME1, cs */
+
+    t &= (uint32_t)DP_TIME_MASK;
+
+    return ((agc_dp_t)t);
+}
+
+/**********************************************************************
+ * CDULOGIC (RTB_OP_CODES.agc p.1397): convert the SP two's-complement CDU
+ * angle in MPAC (scaled in half-revolutions) to a DP ones'-complement angle
+ * scaled in revolutions.
+ *
+ * The AGC multiplies the word by HALF and, for a negative pattern, adds
+ * -HALF into MPAC+1; that -1/2 LSB correction is exactly the difference
+ * between the ones'- and two's-complement readings of the same pattern, so
+ * the result is the true two's-complement value / 2: dp = v * 2^13.
+ *
+ * ARGUMENTS:
+ *   cdu_pattern  uint16_t  I   CDU angle, 15-bit 2's complement pattern,
+ *                              half-revolutions
+ *
+ * RETURNS: the angle as a DP fraction of a revolution (2^0 rev)
+ **********************************************************************/
+agc_dp_t agc_rtb_cdulogic(uint16_t cdu_pattern)
+{
+    int32_t v = cdu_pattern_value(cdu_pattern);           /* 2^-14 half-revs       */
+    agc_dp_t r = (agc_dp_t)(v * (int32_t)(SP_RANGE / 2)); /* revolutions, 2^0 */
+
+    return (r); /* revolutions, scale 2^0 */
+}
+
+/**********************************************************************
+ * SGNAGREE / TPAGREE (RTB_OP_CODES.agc p.1397, INTERPRETER.agc TPAGREE):
+ * force sign agreement among the three words of MPAC.  Each word is a signed
+ * SP word (sign + 14 bits).  The value V = w0*2^28 + w1*2^14 + w2 (in units of
+ * 2^-42) is preserved; afterwards every non-zero word has the sign of V.
+ * TPAGREE also returns the signum of the input in A; that is the return
+ * value here (+1, 0, -1).
+ *
+ * ARGUMENTS:
+ *   mpac  agc_mpac_tp_t *  I/O word-level MPAC, MPAC+1, MPAC+2, each an
+ *                              SP word
+ **********************************************************************/
+int agc_rtb_sgnagree(agc_mpac_tp_t* mpac)
+{
+    int64_t v = ((int64_t)mpac->w[0] * SP_RANGE * SP_RANGE) + ((int64_t)mpac->w[1] * SP_RANGE) +
+                (int64_t)mpac->w[2]; /* V, units of 2^-42 */
+    int sign = 0;                    /* signum of V, the TPAGREE result in A */
+    int64_t mag = (v < 0) ? -v : v;  /* |V|, 2^-42 */
+
+    /* DEVIATION: when |V| >= 1 the AGC leaves an overflowed high word; the
+     * C version saturates the high word at POSMAX instead.                  */
+    int64_t hi = mag / ((int64_t)SP_RANGE * SP_RANGE); /* |MPAC| */
+
+    if (v > 0)
+    {
+        sign = 1;
+    }
+    else if (v < 0)
+    {
+        sign = -1;
+    }
+
+    if (hi > AGC_SP_MAX)
+    {
+        hi = AGC_SP_MAX;
+    }
+
+    int64_t mid = (mag / SP_RANGE) % SP_RANGE; /* MPAC+1 magnitude */
+    int64_t lo = mag % SP_RANGE;               /* MPAC+2 magnitude */
+
+    mpac->w[0] = (agc_sp_t)(sign * hi);
+    mpac->w[1] = (agc_sp_t)(sign * mid);
+    mpac->w[2] = (agc_sp_t)(sign * lo);
+
+    return (sign);
+} /* agc_rtb_sgnagree */
+
+/**********************************************************************
+ * SGNAGREE on a DP pair (RTB_OP_CODES.agc p.1397, MPAC+2 = 0) -- the
+ * agreed DP in agc_dp_t form
+ *
+ * ARGUMENTS:
+ *   hi  agc_sp_t  I   MPAC, SP word
+ *   lo  agc_sp_t  I   MPAC+1, SP word
+ *
+ * RETURNS: the DP value of the pair, units of 2^-28
+ **********************************************************************/
+agc_dp_t agc_rtb_sgnagree_dp(agc_sp_t hi, agc_sp_t lo)
+{
+    agc_mpac_tp_t m; /* word-level MPAC image */
+
+    m.w[0] = hi;
+    m.w[1] = lo;
+    m.w[2] = 0;
+    const int sg = agc_rtb_sgnagree(&m); /* signum of the agreed pair: 0 gives +0 */
+
+    return ((sg == 0) ? 0
+                      : (agc_dp_t)((int32_t)m.w[0] * (int32_t)SP_RANGE +
+                                   (int32_t)m.w[1])); /* +0 when both words are zero */
+}
+
+/**********************************************************************
+ * 1TO2SUB (RTB_OP_CODES.agc p.1398) on the MPAC words: DDOUBL (the minor
+ * word's doubling carries into the major word), keep the major word,
+ * express it as a two's-complement pattern (CCS/AD ONE, COM: -0 gives
+ * +0); the LIMITS correction on overflow makes the result the angle
+ * modulo one revolution. The major word after DDOUBL depends on the
+ * words, not only on their value: words whose signs disagree (as ASIN,
+ * BDSU, ARCTRIG and DAD leave them) convert to counts differing by one
+ * from the value's (yaAGC oracle, tests/oracle/alignment.c RRANGLES).
+ *
+ * ARGUMENTS:
+ *   w  agc_dp_words_t  I   angle in revolutions (2^0) as MPAC, MPAC+1
+ *
+ * RETURNS: the 15-bit 2's complement pattern, half-revolutions
+ **********************************************************************/
+static uint16_t one_to_two(agc_dp_words_t w)
+{
+    int32_t a = 2 * (int32_t)w.hi; /* DDOUBL major word, counts */
+    int32_t carry = 0;             /* from 2 x minor word       */
+
+    if (2 * (int32_t)w.lo > AGC_SP_MAX)
+    {
+        carry = 1;
+    }
+    else if (2 * (int32_t)w.lo < -AGC_SP_MAX)
+    {
+        carry = -1;
+    }
+    else
+    {
+        /* no carry */
+    }
+
+    a += carry;
+
+    return (cdu_value_pattern(a)); /* LIMITS: modulo one revolution */
+}
+
+/**********************************************************************
+ * 1STO2S (RTB_OP_CODES.agc p.1397): DP ones'-complement angle in revolutions
+ * -> SP two's-complement angle in half-revolutions (MPAC+1 cleared).
+ *
+ * ARGUMENTS:
+ *   angle_rev  agc_dp_t  I   DP angle, revolutions (2^0)
+ *
+ * RETURNS: the SP 2's complement angle, half-revolutions (MPAC)
+ **********************************************************************/
+uint16_t agc_rtb_1sto2s(agc_dp_t angle_rev)
+{
+    uint16_t p = one_to_two(agc_dp_to_words(angle_rev)); /* 2's comp half-revs */
+
+    return (p);
+}
+
+/**********************************************************************
+ * 1STO2S (RTB_OP_CODES.agc p.1397) on the MPAC words as an interpretive
+ * sequence leaves them (signs may disagree): see one_to_two.
+ *
+ * ARGUMENTS:
+ *   w  agc_dp_words_t  I   angle in revolutions (2^0) as MPAC, MPAC+1
+ *
+ * RETURNS: the SP 2's complement angle, half-revolutions (MPAC)
+ **********************************************************************/
+uint16_t agc_rtb_1sto2s_words(agc_dp_words_t w)
+{
+    uint16_t p = one_to_two(w); /* 2's comp half-revs */
+
+    return (p);
+}
+
+/**********************************************************************
+ * V1STO2S (RTB_OP_CODES.agc pp.1397-1398): 1STO2S on each component of a
+ * vector of angles; result in MPAC, MPAC+1, MPAC+2 (TP mode).
+ *
+ * ARGUMENTS:
+ *   angles_rev  agc_vec_t    I   vector of DP angles, revolutions
+ *   out         uint16_t []  O   MPAC, MPAC+1, MPAC+2: 2's complement
+ *                                half-revolutions
+ *
+ **********************************************************************/
+void agc_rtb_v1sto2s(agc_vec_t angles_rev, uint16_t out[3])
+{
+    for (int i = 0; i < AGC_VEC_N; i++)
+    {
+        out[i] = one_to_two(agc_dp_to_words(angles_rev.c[i]));
+    }
+}
+
+/**********************************************************************
+ * 2V1STO2S (RTB_OP_CODES.agc p.1398): two-component version used by the RR;
+ * results arrive in A (first component) and L (second). The components
+ * are the MPAC words RRANGLES leaves (signs may disagree).
+ *
+ * ARGUMENTS:
+ *   a    agc_dp_words_t  I   first angle, revolutions (to A)
+ *   b    agc_dp_words_t  I   second angle, revolutions (to L)
+ *   out  uint16_t []     O   the two 2's complement patterns,
+ *                            half-revolutions
+ *
+ **********************************************************************/
+void agc_rtb_2v1sto2s(agc_dp_words_t a, agc_dp_words_t b, uint16_t out[2])
+{
+    out[0] = one_to_two(a);
+    out[1] = one_to_two(b);
+}
+
+/**********************************************************************
+ * CDUINC (RTB_OP_CODES.agc pp.1398-1399): increment a two's-complement CDU
+ * angle register by the ones'-complement SP quantity INC.  The AGC converts
+ * the angle to ones' complement, adds, converts back and repairs a crossing
+ * of +-180 deg by adding 37777 or 40000 (LIMITS); the net effect is
+ * addition modulo 2^15 on the two's-complement pattern.
+ *
+ * ARGUMENTS:
+ *   angle_pattern  uint16_t  I   CDU angle register, 2's complement,
+ *                                half-revolutions
+ *   inc            agc_sp_t  I   ones' complement SP increment, 2^-14
+ *                                half-revolution
+ *
+ * RETURNS: the new 2's complement pattern
+ **********************************************************************/
+static uint16_t agc_rtb_cduinc(uint16_t angle_pattern, agc_sp_t inc)
+{
+    int32_t a = cdu_pattern_value(angle_pattern); /* angle, 2^-14 half-rev */
+
+    uint16_t r = cdu_value_pattern(a + (int32_t)inc); /* new pattern */
+
+    return (r);
+}
+
+/**********************************************************************
+ * INCRCDUS (RT8_OP_CODES.agc, Comanche only): increment THETAD, +1, +2 by
+ * the high words of the MPAC vector components using CDUINC.  The caller
+ * passes the THETAD patterns; the vector components are SP increments held
+ * in the high word of each DP component.
+ *
+ * ARGUMENTS:
+ *   thetad  uint16_t []  I/O THETAD, +1, +2 as 2's complement patterns,
+ *                            half-revolutions
+ *   incr    agc_vec_t    I   MPAC vector; the high word of each component
+ *                            is the SP increment
+ *
+ **********************************************************************/
+void agc_rtb_incrcdus(uint16_t thetad[3], agc_vec_t incr)
+{
+    for (int i = 0; i < AGC_VEC_N; i++)
+    {
+        agc_sp_t hi = agc_dp_high(incr.c[i]); /* MPAC, MPAC+3, +5 high words: CDU counts 2^0 */
+
+        thetad[i] = agc_rtb_cduinc(thetad[i], hi);
+    }
+}
+
+/**********************************************************************
+ * READPIPS (RT8_OP_CODES.agc, Comanche only): read PIPAX, PIPAY, PIPAZ
+ * under INHINT into the high words of a vector (low words zero), VMODE.
+ * Result scale: PIPA pulses, 2^14 pulses per unit of the high word.
+ *
+ * RETURNS: the PIPA counts in the high words of a vector (VMODE), 2^14
+ *          pulses
+ **********************************************************************/
+agc_vec_t agc_rtb_readpips(void)
+{
+    agc_inhint();
+    agc_sp_t x = agc_erase_pipax(); /* PIPAX, pulses, 2^0 */
+    agc_sp_t y = agc_erase_pipay(); /* PIPAY, pulses, 2^0 */
+    agc_sp_t z = agc_erase_pipaz(); /* PIPAZ, pulses, 2^0 */
+
+    agc_relint();
+
+    agc_vec_t v; /* VMODE result, 2^14 pulses */
+
+    v.c[0] = (agc_dp_t)x * (agc_dp_t)SP_RANGE;
+    v.c[1] = (agc_dp_t)y * (agc_dp_t)SP_RANGE;
+    v.c[2] = (agc_dp_t)z * (agc_dp_t)SP_RANGE;
+
+    return (v);
+}
+
+/**********************************************************************
+ * PULSEIMU (RTB_OP_CODES.agc p.1400): torque the gyros with the commands
+ * whose address arrives in X1, i.e. call IMUPULSE without the IMUSTALL.
+ *
+ * ARGUMENTS:
+ *   gyro_cmds  agc_vec_t  I   gyro torquing commands (the words X1
+ *                             addresses), pulses
+ *
+ * RETURNS: the IMUPULSE status (OK, or BUSY when the gyros are in use)
+ **********************************************************************/
+agc_status_t agc_rtb_pulseimu(agc_vec_t gyro_cmds)
+{
+    return (agc_imu_pulse(gyro_cmds.c)); /* OGC buffer */
+}
+
+/**********************************************************************
+ * TRANSP1 / TRANSP2 (RT8_OP_CODES.agc, Comanche only): transpose the 3x3
+ * matrix XNB (TRANSP1) or XNB1 (TRANSP2) in place by three DXCH swaps.
+ *
+ * ARGUMENTS:
+ *   m  agc_mat_t *  I/O XNB or XNB1, transposed in place
+ *
+ **********************************************************************/
+void agc_rtb_transp(agc_mat_t* m)
+{
+    static const int swap_r[3] = {0, 0, 1};
+    static const int swap_c[3] = {1, 2, 2};
+
+    for (int k = 0; k < 3; k++)
+    {
+        int r = swap_r[k]; /* row of the swap */
+        int c = swap_c[k]; /* column of the swap */
+
+        agc_dp_t t = m->row[r].c[c]; /* DXCH temporary, scale of XNB */
+
+        m->row[r].c[c] = m->row[c].c[r];
+        m->row[c].c[r] = t;
+    }
+}
+
+/**********************************************************************
+ * SIGNMPAC (RTB_OP_CODES.agc p.1401): set MPAC to DPOSMAX or -DPOSMAX by the
+ * sign of the high word of MPAC (+0 -> POSMAX, -0 -> NEGMAX).  Used directly
+ * as "RTB SIGNMPAC" and as the BOVB target that limits MPAC on overflow.
+ * A tiny negative DP has a -0 high word, so "v < 0" is the faithful test.
+ *
+ * ARGUMENTS:
+ *   mpac  agc_dp_t  I   MPAC, DP
+ *
+ * RETURNS: DPOSMAX or -DPOSMAX (2^0) by the sign of mpac
+ **********************************************************************/
+agc_dp_t agc_rtb_signmpac(agc_dp_t mpac)
+{
+    agc_dp_t r = (mpac < 0) ? -AGC_DP_MAX : AGC_DP_MAX; /* +-DPOSMAX, 2^0 */
+
+    return (r);
+}
+
+/**********************************************************************
+ * NORMUNIT / NORMUNX1 (RTB_OP_CODES.agc pp.1401-1402): like UNIT, but when
+ * the high words of all three components are zero the vector is first
+ * shifted left 13 so that UNIT does not blow up.  The shift count (13 or 0)
+ * is left in 37D (NORMUNIT) or X1 (NORMUNX1): returned in *shift.  As the
+ * AGC warns, after a shift the magnitude in 36D is too large by 2^13 and
+ * the square in 34D by 2^26.
+ *
+ * The AGC forms the shifted component with "CA MPAC+1, MP BIT14, DAS MPAC":
+ * DAS adds lo*2^13 to the pair (0, lo) still in MPAC, so the shifted value is
+ * lo*(2^13 + 1) ("DAS GAINS A LITTLE ACCURACY").  That is kept here.
+ *
+ * ARGUMENTS:
+ *   ip     agc_interp_t *  I   interpreter context (overflow, push-down
+ *                              state)
+ *   v      agc_vec_t       I   MPAC vector
+ *   shift  int *           O   13 if the vector was shifted, else 0 (37D
+ *                              / X1)
+ *   abval  agc_dp_t *      O   |v| as UNIT leaves it in 36D (2^13 too
+ *                              large after a shift)
+ *   vsq    agc_dp_t *      O   |v|^2 as UNIT leaves it in 34D (2^26 too
+ *                              large after a shift)
+ *
+ * RETURNS: the unit vector (half-unit, as UNIT returns it)
+ **********************************************************************/
+agc_vec_t agc_rtb_normunit(agc_interp_t* ip, agc_vec_t v, int* shift, agc_dp_t* abval,
+                           agc_dp_t* vsq)
+{
+    agc_vec_t w = v; /* vector given to UNIT, scale of v */
+    int n = 0;       /* shift count (37D) */
+
+    bool all_small = true; /* all high words zero */
+
+    for (int i = 0; i < AGC_VEC_N; i++)
+    {
+        if (v.c[i] >= (agc_dp_t)SP_RANGE || v.c[i] <= -(agc_dp_t)SP_RANGE)
+        {
+            all_small = false;
+        }
+    }
+
+    if (all_small)
+    {
+        for (int i = 0; i < AGC_VEC_N; i++)
+        {
+            w.c[i] = v.c[i] * (agc_dp_t)NORMUNIT_FACTOR;
+        }
+
+        n = NORMUNIT_SHIFT;
+    }
+
+    if (shift != NULL)
+    {
+        *shift = n;
+    }
+
+    return (agc_vec_unit(ip, w, abval, vsq)); /* UNIT +1               */
+}
+
+/**********************************************************************
+ * VECSGNAG (RTB_OP_CODES.agc p.1402): force sign agreement in each component
+ * of the vector in MPAC (VECAGREE).  agc_dp_t components are always in sign
+ * agreement, so this is the identity; kept so callers mirror the AGC text.
+ *
+ * ARGUMENTS:
+ *   v  agc_vec_t  I   MPAC vector
+ *
+ * RETURNS: v unchanged
+ **********************************************************************/
+agc_vec_t agc_rtb_vecsgnag(agc_vec_t v)
+{
+    return (v);
+}
