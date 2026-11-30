@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Apollo 11 | Mission Control</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #101815; color: #dce9e0; font: 15px system-ui, sans-serif; }
+    main { max-width: 1440px; margin: auto; padding: 16px; }
+    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+    h1 { font-size: 1.15rem; letter-spacing: .12em; margin: 0 0 12px; }
+    a { color: #8ef6b7; }
+    #canvas { display: block; width: 100%; height: auto; aspect-ratio: 12 / 7; background: #080e0b; border: 1px solid #394f48; outline-color: #8ef6b7; }
+    form, .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+    input, button { font: inherit; color: inherit; background: #18251f; border: 1px solid #52675d; padding: 9px; border-radius: 4px; }
+    input[type=text] { flex: 1; min-width: 150px; font-family: monospace; }
+    button { cursor: pointer; } button:disabled, input:disabled { opacity: .5; cursor: default; }
+    p { color: #a4b7aa; line-height: 1.5; } #status { color: #8ef6b7; overflow-wrap: anywhere; }
+    code { color: #8ef6b7; }
+  </style>
+</head>
+<body>
+<main>
+  <header><h1>APOLLO 11 / MISSION CONTROL</h1><a href="https://github.com/atsb/Apollo-11-CPP-Full-Mission-Control">Source &amp; documentation</a></header>
+  <div id="status" role="status">Loading flight computer…</div>
+  <canvas id="canvas" tabindex="0" aria-label="Apollo mission control display" width="960" height="560"></canvas>
+  <form id="commands">
+    <label for="command">Command</label>
+    <input id="command" type="text" placeholder="help" maxlength="256" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+    <button id="send" disabled>Send</button>
+  </form>
+  <div class="tools">
+    <label for="import">Import file</label><input id="import" type="file" disabled>
+    <label for="path">Export path</label><input id="path" type="text" placeholder="ascent.csv" disabled>
+    <button id="export" disabled>Download file</button>
+  </div>
+  <p>Click the console to use its original keyboard prompt, or send commands above. Imported files are available by filename in the virtual working directory. Before exporting telemetry, issue <code>telemetry off</code>. Files are temporary until downloaded. Reload the page to restart after <code>quit</code>.</p>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const reportStatus = message => { byId('status').textContent = message; };
+  const enable = () => ['command', 'send', 'import', 'path', 'export'].forEach(id => byId(id).disabled = false);
+  var Module = {
+    canvas: byId('canvas'),
+    print: message => console.log(message),
+    printErr: message => { console.error(message); reportStatus(String(message)); },
+    setStatus: message => { if (message) reportStatus(message); },
+    onRuntimeInitialized: () => { reportStatus('Flight computer ready'); enable(); },
+    onAbort: reason => reportStatus('Flight computer stopped: ' + reason)
+  };
+  byId('canvas').addEventListener('pointerdown', () => byId('canvas').focus());
+  byId('canvas').addEventListener('webglcontextlost', event => { event.preventDefault(); reportStatus('Graphics context lost. Reload to restart.'); });
+  byId('commands').addEventListener('submit', event => {
+    event.preventDefault();
+    const field = byId('command');
+    const entry = field.value.trim();
+    if (!entry) return;
+    try {
+      if (!Module.ccall('ApolloSubmitCommand', 'number', ['string'], [entry])) throw new Error('Command rejected or queue full.');
+      field.value = '';
+      if (entry === 'quit') reportStatus('Quit requested. Reload to restart.');
+    } catch (error) { reportStatus(String(error)); }
+  });
+  byId('import').addEventListener('change', async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      if (file.name === '.' || file.name === '..' || /[\\/]/.test(file.name)) throw new Error('Invalid filename.');
+      const fs = Module.FS;
+      const path = '/' + file.name;
+      if (fs.analyzePath(path).exists) throw new Error('A file with that name already exists. Rename it before importing.');
+      fs.writeFile(path, new Uint8Array(await file.arrayBuffer()));
+      reportStatus('Imported: ' + file.name);
+    } catch (error) { reportStatus('Import failed: ' + error); }
+    event.target.value = '';
+  });
+  byId('export').addEventListener('click', () => {
+    try {
+      const path = byId('path').value.trim();
+      if (!path) throw new Error('Enter a filename first.');
+      const bytes = Module.FS.readFile(path);
+      const url = URL.createObjectURL(new Blob([bytes], {type: 'application/octet-stream'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = path.split('/').pop();
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      reportStatus('Exported: ' + path);
+    } catch (error) { reportStatus('Export failed: ' + error); }
+  });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

@@ -5,13 +5,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(APOLLO_BUILD_GUI "Build the SDL3 guidance console" ON)
-set(APOLLO_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-data")
-add_executable(apollo_fixed_images src/ToolFixedMemoryImages.cpp)
-add_custom_command(OUTPUT "${APOLLO_DATA_DIR}/Comanche055.bin" "${APOLLO_DATA_DIR}/Luminary099.bin"
-    COMMAND $<TARGET_FILE:apollo_fixed_images> "${APOLLO_DATA_DIR}"
-    DEPENDS apollo_fixed_images VERBATIM)
-add_custom_target(apollo_data ALL DEPENDS "${APOLLO_DATA_DIR}/Comanche055.bin" "${APOLLO_DATA_DIR}/Luminary099.bin")
-add_executable(nassp_erasable src/ToolNasspErasable.cpp)
+# APOLLO_WEB_PORT_V1
+if(EMSCRIPTEN)
+    set(APOLLO_DATA_DIR "" CACHE PATH "Directory containing host-generated AGC fixed memory images")
+    foreach(image Comanche055.bin Luminary099.bin)
+        if(NOT EXISTS "${APOLLO_DATA_DIR}/${image}")
+            message(FATAL_ERROR "Missing ${image}; build the native apollo_data target first")
+        endif()
+    endforeach()
+    add_compile_options(-fexceptions)
+    add_custom_target(apollo_data DEPENDS
+        "${APOLLO_DATA_DIR}/Comanche055.bin"
+        "${APOLLO_DATA_DIR}/Luminary099.bin")
+else()
+    set(APOLLO_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-data")
+    add_executable(apollo_fixed_images src/ToolFixedMemoryImages.cpp)
+    add_custom_command(OUTPUT "${APOLLO_DATA_DIR}/Comanche055.bin" "${APOLLO_DATA_DIR}/Luminary099.bin"
+        COMMAND $<TARGET_FILE:apollo_fixed_images> "${APOLLO_DATA_DIR}"
+        DEPENDS apollo_fixed_images VERBATIM)
+    add_custom_target(apollo_data ALL DEPENDS "${APOLLO_DATA_DIR}/Comanche055.bin" "${APOLLO_DATA_DIR}/Luminary099.bin")
+    add_executable(nassp_erasable src/ToolNasspErasable.cpp)
+endif()
+
 set(flight_sources
     src/FlightCoreAssert.cpp
     src/FlightCoreChannels.cpp
@@ -283,9 +298,33 @@ target_include_directories(console_core PUBLIC includes)
 target_link_libraries(console_core PUBLIC flight_core rope_core)
 add_dependencies(console_core apollo_data)
 if(APOLLO_BUILD_GUI)
-    find_package(SDL3 CONFIG REQUIRED)
-    add_executable(ApolloConsole src/Main.cpp)
-    target_link_libraries(ApolloConsole PRIVATE console_core SDL3::SDL3)
-    add_custom_command(TARGET ApolloConsole POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${APOLLO_DATA_DIR}" "$<TARGET_FILE_DIR:ApolloConsole>/data")
+    if(EMSCRIPTEN)
+        add_executable(ApolloConsole src/Main.cpp)
+        target_link_libraries(ApolloConsole PRIVATE console_core)
+        target_compile_options(ApolloConsole PRIVATE --use-port=sdl3)
+        target_link_options(ApolloConsole PRIVATE
+            --use-port=sdl3
+            -fexceptions
+            -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=4194304
+            -sFORCE_FILESYSTEM=1
+            -sEXPORTED_RUNTIME_METHODS=FS,ccall
+            "SHELL:--preload-file \"${APOLLO_DATA_DIR}@/data\""
+            "SHELL:--shell-file \"${CMAKE_CURRENT_SOURCE_DIR}/web/Shell.html\""
+        )
+        set_target_properties(ApolloConsole PROPERTIES
+            OUTPUT_NAME index
+            SUFFIX ".html"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/site")
+        set_property(TARGET ApolloConsole APPEND PROPERTY LINK_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/web/Shell.html"
+            "${APOLLO_DATA_DIR}/Comanche055.bin"
+            "${APOLLO_DATA_DIR}/Luminary099.bin")
+    else()
+        find_package(SDL3 CONFIG REQUIRED)
+        add_executable(ApolloConsole src/Main.cpp)
+        target_link_libraries(ApolloConsole PRIVATE console_core SDL3::SDL3)
+        add_custom_command(TARGET ApolloConsole POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${APOLLO_DATA_DIR}" "$<TARGET_FILE_DIR:ApolloConsole>/data")
+    endif()
 endif()

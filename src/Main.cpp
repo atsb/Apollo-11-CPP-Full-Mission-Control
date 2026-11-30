@@ -6,6 +6,12 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
+// APOLLO_WEB_PORT_V1
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -21,6 +27,10 @@
 namespace
 {
 using namespace apollo;
+
+#ifdef __EMSCRIPTEN__
+std::deque<std::string> webCommands;
+#endif
 enum class View
 {
     luminary,
@@ -673,8 +683,27 @@ void draw(SDL_Renderer* r, const Console& c)
     SDL_RenderPresent(r);
 }
 
+void submitCommand(Console& console, double& tick_credit)
+{
+    console.previous = console.input;
+    console.note("> " + console.input);
+    try
+    {
+        console.command(console.input);
+        tick_credit = 0;
+    }
+    catch (const std::exception& error)
+    {
+        console.note(error.what());
+    }
+    console.input.clear();
+}
+
 int application(int argc)
 {
+#ifdef __EMSCRIPTEN__
+    static
+#endif
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
         SDL_CreateWindow("Apollo 11 | Mission Control", 1440, 840, SDL_WINDOW_RESIZABLE),
         SDL_DestroyWindow);
@@ -682,6 +711,9 @@ int application(int argc)
     {
         throw std::runtime_error(SDL_GetError());
     }
+#ifdef __EMSCRIPTEN__
+    static
+#endif
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer(
         SDL_CreateRenderer(window.get(), nullptr), SDL_DestroyRenderer);
     if (!renderer ||
@@ -692,21 +724,51 @@ int application(int argc)
         throw std::runtime_error(SDL_GetError());
     }
 
-    FlightComputer flight(std::filesystem::path(SDL_GetBasePath()) / "data");
+#ifdef __EMSCRIPTEN__
+    static
+#endif
+    FlightComputer flight(
+#ifdef __EMSCRIPTEN__
+        std::filesystem::path("/data")
+#else
+        std::filesystem::path(SDL_GetBasePath()) / "data"
+#endif
+    );
+#ifdef __EMSCRIPTEN__
+    static
+#endif
     Console console(flight);
     console.note("Type key V35E to test the DSKY lamps. Type help for controls.");
     if (argc != 1)
         throw std::invalid_argument("Usage: ApolloConsole");
+#ifdef __EMSCRIPTEN__
+    static
+#endif
     double tick_credit = 0;
+#ifdef __EMSCRIPTEN__
+    static
+#endif
     auto last = SDL_GetTicksNS();
+#ifdef __EMSCRIPTEN__
+    emscripten_set_main_loop(+[]()
+#else
     do
+#endif
     {
         const auto ticks = SDL_GetTicksNS();
-        const double delta = static_cast<double>(ticks - last) * 1e-9;
+        const double delta =
+#ifdef __EMSCRIPTEN__
+            std::min(static_cast<double>(ticks - last) * 1e-9, 0.25);
+#else
+            static_cast<double>(ticks - last) * 1e-9;
+#endif
         last = ticks;
         if (console.running && console.view == View::flight)
         {
             tick_credit += delta * 100.0 * console.speed;
+#ifdef __EMSCRIPTEN__
+            tick_credit = std::min(tick_credit, 100.0);
+#endif
             const auto steps = static_cast<unsigned>(std::min(tick_credit, 100.0));
             try
             {
@@ -725,6 +787,14 @@ int application(int argc)
         {
             console.elapsed += delta * console.speed;
         }
+        #ifdef __EMSCRIPTEN__
+        while (!webCommands.empty() && !console.quit)
+        {
+            console.input = std::move(webCommands.front());
+            webCommands.pop_front();
+            submitCommand(console, tick_credit);
+        }
+#endif
         SDL_Event e;
         while (SDL_PollEvent(&e))
         {
@@ -759,28 +829,43 @@ int application(int argc)
             }
             if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER)
             {
-                console.previous = console.input;
-                console.note("> " + console.input);
-                try
-                {
-                    console.command(console.input);
-                    tick_credit = 0;
-                }
-                catch (const std::exception& error)
-                {
-                    console.note(error.what());
-                }
-                console.input.clear();
+                submitCommand(console, tick_credit);
             }
         }
         draw(renderer.get(), console);
+#ifdef __EMSCRIPTEN__
+        if (console.quit)
+        {
+            console.telemetry.close();
+            SDL_StopTextInput(window.get());
+            emscripten_cancel_main_loop();
+        }
+    }, 0, true);
+#else
         SDL_Delay(12);
     } while (!console.quit);
+#endif
     return 0;
 }
 } // namespace
+
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE int ApolloSubmitCommand(const char* command)
+{
+    if (!command || webCommands.size() >= 32)
+        return 0;
+    std::string entry(command);
+    if (entry.empty() || entry.size() > 256)
+        return 0;
+    webCommands.push_back(std::move(entry));
+    return 1;
+}
+#endif
 int main(int argc, char**)
 {
+    #ifdef __EMSCRIPTEN__
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_KEYBOARD_ELEMENT, "#canvas");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::cerr << SDL_GetError() << '\n';
