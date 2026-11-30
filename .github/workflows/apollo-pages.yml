@@ -1,52 +1,94 @@
-name: Apollo Mission Control - Web
+name: Apollo Mission Control - Build and Deploy
 
 on:
   push:
+    branches: [master]
+  pull_request:
     branches: [master]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: apollo-pages
+  group: apollo-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
+    name: Native and WebAssembly builds
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Apply web platform changes
-        run: python3 web/ApplyWebPort.py
-      - name: Generate fixed memory images on the host
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up native SDL3
+        uses: libsdl-org/setup-sdl@main
+        id: sdl
+        with:
+          version: '3.2.30'
+          install-linux-dependencies: true
+
+      - name: Configure native build
+        run: >-
+          cmake -S . -B build-native
+          -DCMAKE_BUILD_TYPE=Release
+          -DAPOLLO_BUILD_GUI=ON
+          -DCMAKE_PREFIX_PATH="${{ steps.sdl.outputs.prefix }}"
+
+      - name: Compile native application and fixed memory images
         run: |
-          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release -DAPOLLO_BUILD_GUI=OFF
-          cmake --build build-host --target apollo_data --parallel 2
-      - uses: emscripten-core/setup-emsdk@v15
+          cmake --build build-native --parallel 2
+          cmake --build build-native --target apollo_data --parallel 2
+          test -s build-native/generated-data/Comanche055.bin
+          test -s build-native/generated-data/Luminary099.bin
+
+      - name: Set up Emscripten
+        uses: emscripten-core/setup-emsdk@v15
         with:
           version: '4.0.23'
-      - name: Build WebAssembly application
+
+      - name: Configure WebAssembly build
+        run: >-
+          emcmake cmake -S . -B build-web
+          -DCMAKE_BUILD_TYPE=Release
+          -DAPOLLO_BUILD_GUI=ON
+          -DAPOLLO_DATA_DIR="$PWD/build-native/generated-data"
+
+      - name: Compile WebAssembly application
+        run: cmake --build build-web --target ApolloConsole --parallel 2
+
+      - name: Verify and prepare website
         run: |
-          emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release -DAPOLLO_DATA_DIR="$PWD/build-host/generated-data"
-          cmake --build build-web --target ApolloConsole --parallel 2
           for file in index.html index.js index.wasm index.data; do
             test -s "build-web/site/$file"
           done
           cp LICENSE HowToUse.md build-web/site/
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+          touch build-web/site/.nojekyll
+
+      - name: Upload GitHub Pages artifact
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: build-web/site
+
   deploy:
+    name: Deploy WebAssembly to GitHub Pages
     needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy Mission Control
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Publish website
         id: deployment
         uses: actions/deploy-pages@v4
