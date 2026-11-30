@@ -1833,7 +1833,13 @@ static unsigned OldChannel14 = 0, GyroTimer = 0;
 static uint64_t ImuCduCount = 0;
 static unsigned ImuChannel14 = 0;
 
+#pragma push_macro("c")
+#undef c
+
 #include "RopePeripheralState.h"
+
+#pragma pop_macro("c")
+
 #include <algorithm>
 
 RopePeripheralState capture_rope_peripherals()
