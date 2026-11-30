@@ -17,13 +17,21 @@
       --border: #52675d;
       --accent: #9af9be;
       --padding: clamp(10px, 2vw, 24px);
+      --command-height: 76px;
+      --command-width: 100vw;
     }
     *, *::before, *::after { box-sizing: border-box; }
-    body { margin: 0; min-width: 0; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    /* A single full-page scrolling surface prevents wide canvases from expanding
+       the mobile browser layout viewport. No individual panel scrolls. */
     main {
-      width: 100%; max-width: 1600px; margin-inline: auto;
+      position: fixed; inset: 0;
+      overflow: auto; overscroll-behavior: auto;
+      touch-action: pan-x pan-y pinch-zoom;
+      scroll-padding-top: calc(var(--command-height) + 12px);
+      align-content: start;
       padding: var(--padding);
-      padding-top: max(var(--padding), env(safe-area-inset-top));
+      padding-top: calc(var(--command-height) + var(--padding));
       padding-right: max(var(--padding), env(safe-area-inset-right));
       padding-bottom: max(var(--padding), env(safe-area-inset-bottom));
       padding-left: max(var(--padding), env(safe-area-inset-left));
@@ -37,7 +45,14 @@
     #commands {
       display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
       gap: 8px; align-items: center; margin: 0; min-width: 0;
-      padding: 10px; background: #15211b; border: 1px solid #394f48; border-radius: 6px;
+      position: fixed; top: 0; left: 0; width: var(--command-width); z-index: 20;
+      transform: translate(var(--command-x, 0px), var(--command-y, 0px));
+      padding: 10px;
+      padding-top: max(10px, env(safe-area-inset-top));
+      padding-left: max(10px, env(safe-area-inset-left));
+      padding-right: max(10px, env(safe-area-inset-right));
+      background: #15211b; border-bottom: 1px solid #394f48;
+      box-shadow: 0 3px 12px #080e0b90;
     }
     label { font-weight: 600; }
     input, button, select {
@@ -55,30 +70,36 @@
     .display-options { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: #e5eee8; font-size: 1rem; }
     .display-options label { font-weight: 650; }
     #display-hint { flex: 1 1 220px; color: #d3e2d9; }
-    .viewport { width: 100%; min-width: 0; overflow-x: auto; border: 1px solid #52675d; border-radius: 4px; background: #080e0b; touch-action: pan-x pan-y pinch-zoom; }
-    .canvas-stage { position: relative; width: max-content; }
-    #canvas { display: block; max-width: none; background: #080e0b; transform-origin: top left; }
-    .viewport.scaled .canvas-stage { overflow: hidden; }
-    .viewport.scaled #canvas { position: absolute; top: 0; left: 0; }
+    .viewport { width: 100%; min-width: 0; overflow: visible; touch-action: pan-x pan-y pinch-zoom; }
+    .canvas-stage {
+      position: relative; width: max-content; background: #080e0b;
+      outline: 1px solid #52675d; border-radius: 4px;
+    }
+    .viewport.sized .canvas-stage { overflow: clip; }
+    .viewport.sized #canvas { position: absolute; top: 0; left: 0; }
+    #canvas { display: block; max-width: none; background: #080e0b; transform-origin: top left; touch-action: pan-x pan-y pinch-zoom; }
     .viewport.pixel-sharp #canvas { image-rendering: pixelated; }
-    #pan-controls { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; }
-    #pan-controls[hidden] { display: none; }
-    #display-pan { width: 100%; min-height: 44px; margin: 0; padding: 0; border: 0; background: transparent; accent-color: var(--accent); cursor: pointer; }
+    /* SDL may consume touch events. On touch-first devices use the HTML command bar
+       and let swipes over the console scroll the document natively. */
+    @media (hover: none) and (pointer: coarse) {
+      #canvas { pointer-events: none; }
+    }
     #canvas:focus-visible { outline-offset: -2px; }
     .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; min-width: 0; }
     .file-group { display: grid; gap: 6px; min-width: 0; }
     .export-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
     input[type=file] { width: 100%; }
     p { margin: 0; color: #d3e2d9; line-height: 1.65; overflow-wrap: anywhere; }
-    @media (max-width: 1000px) {
-      #commands { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 2; box-shadow: 0 3px 12px #080e0b90; }
-    }
     @media (max-width: 600px) {
       :root { font-size: 17px; --padding: 10px; }
       input[type=text], button, select { font-size: 1.0625rem; min-height: 48px; }
-      #commands { padding: 8px; }
+      #commands {
+        padding: 8px;
+        padding-top: max(8px, env(safe-area-inset-top));
+        padding-left: max(8px, env(safe-area-inset-left));
+        padding-right: max(8px, env(safe-area-inset-right));
+      }
       #display-hint { flex-basis: 100%; }
-      #pan-controls { gap: 6px; }
     }
     @media (max-width: 540px) {
       #commands { grid-template-columns: minmax(0, 1fr) auto; }
@@ -88,14 +109,15 @@
   </style>
 </head>
 <body>
-<main>
-  <header><h1>APOLLO 11 / MISSION CONTROL</h1><a href="https://github.com/atsb/Apollo-11-CPP-Full-Mission-Control">Source &amp; documentation</a></header>
-  <div id="status" role="status">Loading flight computer…</div>
   <form id="commands">
     <label for="command">Command</label>
     <input id="command" type="text" placeholder="help" maxlength="256" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" disabled>
     <button id="send" type="submit" disabled>Send</button>
   </form>
+<main id="page-scroll" tabindex="0" aria-label="Mission control page">
+  <header><h1>APOLLO 11 / MISSION CONTROL</h1><a href="https://github.com/atsb/Apollo-11-CPP-Full-Mission-Control">Source &amp; documentation</a></header>
+  <div id="status" role="status">Loading flight computer…</div>
+
   <section class="display" aria-label="Mission control display">
     <div class="display-options">
       <label for="display-zoom">Console zoom</label>
@@ -106,13 +128,9 @@
         <option value="2">200% — Sharp</option>
         <option value="3">300% — Extra large</option>
       </select>
-      <span id="display-hint">Scroll sideways to read the full console.</span>
+      <span id="display-hint">Swipe anywhere on the page to navigate the console.</span>
     </div>
-    <div id="pan-controls" hidden>
-      <label for="display-pan">Scroll across</label>
-      <input id="display-pan" type="range" min="0" max="1000" value="0" aria-label="Horizontal console position">
-    </div>
-    <div id="display-viewport" class="viewport" tabindex="0" aria-label="Scrollable mission control display">
+    <div id="display-viewport" class="viewport" aria-label="Mission control display">
       <div id="canvas-stage" class="canvas-stage">
         <canvas id="canvas" tabindex="0" aria-label="Apollo mission control display" width="960" height="560"></canvas>
       </div>
@@ -131,7 +149,7 @@
       </div>
     </div>
   </div>
-  <p>Send commands using the field above, or click the console to use its original keyboard prompt. Imported files are available by filename in the virtual working directory. Before exporting telemetry, issue <code>telemetry off</code>. Files are temporary until downloaded. Reload the page to restart after <code>quit</code>.</p>
+  <p>Send commands using the fixed command bar, or on desktop click the console to use its original keyboard prompt. Imported files are available by filename in the virtual working directory. Before exporting telemetry, issue <code>telemetry off</code>. Files are temporary until downloaded. Reload the page to restart after <code>quit</code>.</p>
 </main>
 <script>
   const byId = id => document.getElementById(id);
@@ -149,16 +167,20 @@
   const displayViewport = byId('display-viewport');
   const canvas = byId('canvas');
   const canvasStage = byId('canvas-stage');
-  const pan = byId('display-pan');
-  const panControls = byId('pan-controls');
-  const mobileViewport = window.matchMedia('(max-width: 600px)');
-  let userSelectedZoom = false;
-  zoomControl.value = mobileViewport.matches ? '2' : '1';
+  const commandBar = byId('commands');
+  const pageScroll = byId('page-scroll');
+  // Preserve the original pixels by default instead of doubling the page width on phones.
+  zoomControl.value = '1';
 
-  const updatePan = () => {
-    const maximum = Math.max(0, displayViewport.scrollWidth - displayViewport.clientWidth);
-    panControls.hidden = maximum < 2;
-    pan.value = maximum ? Math.round(displayViewport.scrollLeft / maximum * 1000) : 0;
+  const updateCommandPosition = () => {
+    const root = document.documentElement;
+    const visual = window.visualViewport;
+    root.style.setProperty('--command-width', `${visual ? visual.width : root.clientWidth}px`);
+    root.style.setProperty('--command-x', `${visual ? visual.offsetLeft : 0}px`);
+    root.style.setProperty('--command-y', `${visual ? visual.offsetTop : 0}px`);
+  };
+  const updateCommandHeight = () => {
+    document.documentElement.style.setProperty('--command-height', `${Math.ceil(commandBar.getBoundingClientRect().height)}px`);
   };
   const updateDisplay = () => {
     // Scale presentation only. SDL retains ownership of its drawing buffer and canvas dimensions.
@@ -167,40 +189,36 @@
     if (!width || !height || !displayViewport.clientWidth) return;
     const fit = zoomControl.value === 'fit';
     const scale = fit ? Math.min(1, displayViewport.clientWidth / width) : Number(zoomControl.value);
-    const scaled = Math.abs(scale - 1) > 0.0001;
-    displayViewport.classList.toggle('scaled', scaled);
-    // Whole-number magnification preserves the edges of bitmap console glyphs.
+    displayViewport.classList.add('sized');
     displayViewport.classList.toggle('pixel-sharp', scale >= 2 && Number.isInteger(scale));
-    canvasStage.style.width = scaled ? `${Math.ceil(width * scale)}px` : '';
-    canvasStage.style.height = scaled ? `${Math.ceil(height * scale)}px` : '';
-    canvas.style.transform = scaled ? `scale(${scale})` : '';
+    canvasStage.style.width = `${Math.ceil(width * scale)}px`;
+    canvasStage.style.height = `${Math.ceil(height * scale)}px`;
+    canvas.style.transform = scale === 1 ? '' : `scale(${scale})`;
     byId('display-hint').textContent = fit
-      ? 'Overview only. Select 200% for larger, sharper text.'
-      : 'Swipe or use Scroll across to view the full console.';
-    if (fit) displayViewport.scrollLeft = 0;
-    updatePan();
+      ? 'Overview. Choose 100% or 200% to read the original console text.'
+      : 'Scroll the whole page up, down or sideways. The command bar stays visible.';
+    if (fit) pageScroll.scrollLeft = 0;
   };
-  zoomControl.addEventListener('change', () => {
-    userSelectedZoom = true;
-    updateDisplay();
-  });
-  pan.addEventListener('input', () => {
-    const maximum = Math.max(0, displayViewport.scrollWidth - displayViewport.clientWidth);
-    displayViewport.scrollLeft = maximum * Number(pan.value) / 1000;
-  });
-  displayViewport.addEventListener('scroll', updatePan, {passive: true});
+  zoomControl.addEventListener('change', updateDisplay);
   const onViewportResize = () => {
-    if (!userSelectedZoom) zoomControl.value = mobileViewport.matches ? '2' : '1';
+    updateCommandPosition();
+    updateCommandHeight();
     updateDisplay();
   };
-  updateDisplay();
+  onViewportResize();
   if (typeof ResizeObserver !== 'undefined') {
     const displayObserver = new ResizeObserver(updateDisplay);
     displayObserver.observe(canvas);
     displayObserver.observe(displayViewport);
+    const commandObserver = new ResizeObserver(updateCommandHeight);
+    commandObserver.observe(commandBar);
   }
   window.addEventListener('resize', onViewportResize);
-  byId('canvas').addEventListener('pointerdown', () => byId('canvas').focus({preventScroll: true}));
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', updateCommandPosition);
+    window.visualViewport.addEventListener('scroll', updateCommandPosition);
+  }
+  byId('canvas').addEventListener('pointerdown', event => { if (event.pointerType !== 'touch') byId('canvas').focus({preventScroll: true}); });
   byId('canvas').addEventListener('webglcontextlost', event => { event.preventDefault(); reportStatus('Graphics context lost. Reload to restart.'); });
   byId('commands').addEventListener('submit', event => {
     event.preventDefault();
