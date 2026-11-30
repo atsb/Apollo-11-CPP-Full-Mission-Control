@@ -2,41 +2,112 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>Apollo 11 | Mission Control</title>
   <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; background: #101815; color: #dce9e0; font: 15px system-ui, sans-serif; }
-    main { max-width: 1440px; margin: auto; padding: 16px; }
-    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-    h1 { font-size: 1.15rem; letter-spacing: .12em; margin: 0 0 12px; }
-    a { color: #8ef6b7; }
-    #canvas { display: block; width: 100%; height: auto; aspect-ratio: 12 / 7; background: #080e0b; border: 1px solid #394f48; outline-color: #8ef6b7; }
-    form, .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
-    input, button { font: inherit; color: inherit; background: #18251f; border: 1px solid #52675d; padding: 9px; border-radius: 4px; }
-    input[type=text] { flex: 1; min-width: 150px; font-family: monospace; }
-    button { cursor: pointer; } button:disabled, input:disabled { opacity: .5; cursor: default; }
-    p { color: #a4b7aa; line-height: 1.5; } #status { color: #8ef6b7; overflow-wrap: anywhere; }
-    code { color: #8ef6b7; }
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      background: #101815;
+      color: #e5eee8;
+      --panel: #18251f;
+      --border: #52675d;
+      --accent: #9af9be;
+      --padding: clamp(10px, 2vw, 24px);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; min-width: 0; }
+    main {
+      width: 100%; max-width: 1600px; margin-inline: auto;
+      padding: var(--padding);
+      padding-top: max(var(--padding), env(safe-area-inset-top));
+      padding-right: max(var(--padding), env(safe-area-inset-right));
+      padding-bottom: max(var(--padding), env(safe-area-inset-bottom));
+      padding-left: max(var(--padding), env(safe-area-inset-left));
+      display: grid; gap: 12px; min-width: 0;
+    }
+    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; min-width: 0; }
+    h1 { font-size: clamp(1.05rem, 2vw, 1.5rem); letter-spacing: .075em; margin: 0; line-height: 1.3; }
+    a, code { color: var(--accent); overflow-wrap: anywhere; }
+    a { text-underline-offset: .2em; }
+    #status { color: var(--accent); overflow-wrap: anywhere; min-width: 0; }
+    #commands {
+      display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 8px; align-items: center; margin: 0; min-width: 0;
+      padding: 10px; background: #15211b; border: 1px solid #394f48; border-radius: 6px;
+    }
+    label { font-weight: 600; }
+    input, button {
+      font: inherit; font-size: 1rem; color: inherit; background: var(--panel);
+      border: 1px solid var(--border); padding: 9px 12px; border-radius: 5px;
+      min-width: 0; max-width: 100%; min-height: 44px;
+    }
+    input[type=text] { width: 100%; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    input::placeholder { color: #a9bdb0; opacity: 1; }
+    button { cursor: pointer; font-weight: 600; white-space: normal; }
+    #send { background: #a4f5c2; color: #10251a; border-color: #a4f5c2; }
+    button:disabled, input:disabled { opacity: .5; cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .display { min-width: 0; display: grid; gap: 8px; }
+    .display-options { display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; color: #b9cbbf; font-size: .875rem; }
+    .display-options label { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+    .display-options input { min-height: 0; width: 20px; height: 20px; padding: 0; margin: 0; accent-color: var(--accent); }
+    .viewport { width: 100%; min-width: 0; overflow-x: auto; border: 1px solid #394f48; border-radius: 4px; background: #080e0b; }
+    #canvas { display: block; width: 100% !important; height: auto !important; max-width: none; background: #080e0b; }
+    #canvas:focus-visible { outline-offset: -2px; }
+    .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; min-width: 0; }
+    .file-group { display: grid; gap: 6px; min-width: 0; }
+    .export-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
+    input[type=file] { width: 100%; }
+    p { margin: 0; color: #b9cbbf; line-height: 1.65; overflow-wrap: anywhere; }
+    @media (max-width: 1000px) {
+      #commands { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 2; box-shadow: 0 3px 12px #080e0b90; }
+      .display-options { display: flex; }
+      #canvas { min-width: 960px; }
+      .viewport.fit-screen #canvas { min-width: 0; }
+    }
+    @media (max-width: 540px) {
+      #commands { grid-template-columns: minmax(0, 1fr) auto; }
+      #commands label { grid-column: 1 / -1; }
+      .export-fields { grid-template-columns: minmax(0, 1fr); }
+    }
   </style>
 </head>
 <body>
 <main>
   <header><h1>APOLLO 11 / MISSION CONTROL</h1><a href="https://github.com/atsb/Apollo-11-CPP-Full-Mission-Control">Source &amp; documentation</a></header>
   <div id="status" role="status">Loading flight computer…</div>
-  <canvas id="canvas" tabindex="0" aria-label="Apollo mission control display" width="960" height="560"></canvas>
   <form id="commands">
     <label for="command">Command</label>
-    <input id="command" type="text" placeholder="help" maxlength="256" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
-    <button id="send" disabled>Send</button>
+    <input id="command" type="text" placeholder="help" maxlength="256" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" disabled>
+    <button id="send" type="submit" disabled>Send</button>
   </form>
+  <section class="display" aria-label="Mission control display">
+    <div class="display-options">
+      <label for="fit-display"><input id="fit-display" type="checkbox"> Fit display to screen</label>
+      <span id="display-hint">Swipe sideways to read the full console.</span>
+    </div>
+    <div id="display-viewport" class="viewport" tabindex="0" aria-label="Scrollable mission control display">
+      <canvas id="canvas" tabindex="0" aria-label="Apollo mission control display" width="960" height="560"></canvas>
+    </div>
+  </section>
   <div class="tools">
-    <label for="import">Import file</label><input id="import" type="file" disabled>
-    <label for="path">Export path</label><input id="path" type="text" placeholder="ascent.csv" disabled>
-    <button id="export" disabled>Download file</button>
+    <div class="file-group">
+      <label for="import">Import file</label>
+      <input id="import" type="file" disabled>
+    </div>
+    <div class="file-group">
+      <label for="path">Export path</label>
+      <div class="export-fields">
+        <input id="path" type="text" placeholder="ascent.csv" disabled>
+        <button id="export" type="button" disabled>Download file</button>
+      </div>
+    </div>
   </div>
-  <p>Click the console to use its original keyboard prompt, or send commands above. Imported files are available by filename in the virtual working directory. Before exporting telemetry, issue <code>telemetry off</code>. Files are temporary until downloaded. Reload the page to restart after <code>quit</code>.</p>
+  <p>Send commands using the field above, or click the console to use its original keyboard prompt. Imported files are available by filename in the virtual working directory. Before exporting telemetry, issue <code>telemetry off</code>. Files are temporary until downloaded. Reload the page to restart after <code>quit</code>.</p>
 </main>
 <script>
   const byId = id => document.getElementById(id);
@@ -50,7 +121,18 @@
     onRuntimeInitialized: () => { reportStatus('Flight computer ready'); enable(); },
     onAbort: reason => reportStatus('Flight computer stopped: ' + reason)
   };
-  byId('canvas').addEventListener('pointerdown', () => byId('canvas').focus());
+  const fitDisplay = byId('fit-display');
+  const displayViewport = byId('display-viewport');
+  const updateDisplay = () => {
+    displayViewport.classList.toggle('fit-screen', fitDisplay.checked);
+    byId('display-hint').textContent = fitDisplay.checked
+      ? 'Turn off fit mode for larger text.'
+      : 'Swipe sideways to read the full console.';
+    if (fitDisplay.checked) displayViewport.scrollLeft = 0;
+  };
+  fitDisplay.addEventListener('change', updateDisplay);
+  updateDisplay();
+  byId('canvas').addEventListener('pointerdown', () => byId('canvas').focus({preventScroll: true}));
   byId('canvas').addEventListener('webglcontextlost', event => { event.preventDefault(); reportStatus('Graphics context lost. Reload to restart.'); });
   byId('commands').addEventListener('submit', event => {
     event.preventDefault();
